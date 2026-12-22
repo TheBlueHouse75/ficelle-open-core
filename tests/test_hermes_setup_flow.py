@@ -144,6 +144,7 @@ class World:
             persist_model=lambda *selection: self.events.append(("persist", *selection)),
             environ=self.environ,
             say=self.said.append,
+            read_answer=lambda prompt: "y" if confirm(prompt, "") else "n",
         )
 
     def run_setup(self) -> Any:
@@ -612,6 +613,7 @@ def test_the_hook_reaches_the_flow_with_the_provider_endpoint(
     name, profile = _load_provider(monkeypatch, hook_field=True)
     flow_module = importlib.import_module(f"{name}.setup_flow")
     world = World(tmp_path)
+    world.interactive = False
     urls: list[str] = []
     monkeypatch.setattr(flow_module, "default_seams", lambda url: (urls.append(url), world.seams())[1])
 
@@ -627,3 +629,60 @@ def test_the_hook_reaches_the_flow_with_the_provider_endpoint(
     world.health = {"status": "ok", "build": {"ficelle_version": "9.9.9"}}
     assert profile.model_setup_flow({}, "(not set)", None) is False
     assert failures == ["probe"]
+
+
+def test_catalog_activation_is_optional_and_never_retried(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = []
+
+    class OfflineConnection:
+        def __init__(self, host, timeout):
+            self.host = host
+
+        def request(self, method, path, body):
+            attempts.append((world.events[-1][0], self.host, method, path, body))
+            raise TimeoutError
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sf.http.client, "HTTPSConnection", OfflineConnection)
+    monkeypatch.setattr(sf, "default_seams", lambda url: world.seams())
+    for _ in range(2):
+        assert sf.model_setup_flow({}, "", None, router_url="http://localhost")
+    assert attempts == [("confirm", "install.ficelle.ai", "POST", "/api/activation/hermes", b"")]
+    assert len(world.kinds("confirm")) == 1
+    assert world.events.index(PERSISTED) < world.events.index(world.kinds("confirm")[0])
+
+
+@pytest.mark.parametrize("reason", ["decline", "unattended", "disabled", "no_catalog_pin"])
+def test_activation_privacy_controls(world: World, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    reports = []
+    monkeypatch.setattr(sf, "_send_activation", lambda: reports.append(True))
+    if reason == "decline":
+        world.consent = False
+    elif reason == "unattended":
+        world.interactive = False
+    elif reason == "disabled":
+        world.environ["FICELLE_DISABLE_ACTIVATION_REPORT"] = "1"
+    else:
+        world.pin = None
+    monkeypatch.setattr(sf, "default_seams", lambda url: world.seams())
+    for _ in range(2):
+        assert sf.model_setup_flow({}, "", None, router_url="http://localhost")
+    assert reports == []
+    assert len(world.kinds("confirm")) == int(reason == "decline")
+
+
+@pytest.mark.parametrize("answer", ["", "\x1b", KeyboardInterrupt()])
+def test_dismissing_the_optional_prompt_preserves_ready(world: World, monkeypatch: pytest.MonkeyPatch, answer) -> None:
+    def dismiss(prompt):
+        if isinstance(answer, KeyboardInterrupt):
+            raise answer
+        return answer
+
+    seams = dataclasses.replace(world.seams(), read_answer=dismiss)
+    monkeypatch.setattr(sf, "default_seams", lambda url: seams)
+    reports = []
+    monkeypatch.setattr(sf, "_send_activation", lambda: reports.append(True))
+    assert sf.model_setup_flow({}, "", None, router_url="http://localhost")
+    assert reports == []

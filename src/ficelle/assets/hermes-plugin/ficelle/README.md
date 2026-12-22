@@ -13,8 +13,9 @@ Requires Hermes 0.22.6 or newer, the first release with the provider setup step.
   names. Loading the plugin, listing models and sending requests never download, install, start or
   write anything. Model listing asks `http://127.0.0.1:8646/v1/models` and falls back to a built-in
   list when Ficelle is not running.
-- **Network:** only the loopback address above, plus the setup step below when you confirm it.
-  No telemetry, no analytics, no other host.
+- **Network:** normal use contacts the loopback listener. Setup can download the bootstrap
+  with your permission. After Ready, a separate Yes allows one empty POST to
+  `install.ficelle.ai` for the optional activation count, even if Core was already installed.
 
 ## Setup step (`hermes model` or `hermes setup`, then select Ficelle)
 
@@ -41,6 +42,19 @@ resume. Selecting Ficelle again resumes.
    succeeds. If it fails and `ficelle doctor` reports no usable provider (**provider-credential**),
    setup says to add a provider key in Ficelle.
 6. **hermes-activation:** writes to Hermes (see below) and prints **Ready**.
+
+### Optional activation count
+
+After **Ready**, the pinned plugin asks once per local user whether to count the setup.
+The default is **No**. Only Yes sends an empty HTTPS POST to
+`https://install.ficelle.ai/api/activation/hermes`. The service keeps a daily UTC total.
+It receives no identifier, prompt, key or model. Network infrastructure sees your IP in
+transit. A contribution cannot be identified or withdrawn once counted.
+
+Set `FICELLE_DISABLE_ACTIVATION_REPORT=1` or `DO_NOT_TRACK=1` before starting Hermes to
+skip the prompt and report. Unattended runs skip both. Either answer creates an empty
+`~/.config/ficelle/hermes-activation-asked` file shared across profiles. There are no
+retries or reports during normal use. Reporting failures leave setup intact.
 
 ### What the bootstrap installs
 
