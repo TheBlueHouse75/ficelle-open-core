@@ -1,8 +1,8 @@
 """Explicit `hermes model` setup step for the Ficelle provider.
 
 Hermes calls this only when the user selects Ficelle in `hermes model` or `hermes setup`. Importing
-the plugin, listing models and sending requests never reach this module's effects. Every external
-effect (HTTP, subprocess, prompt, Hermes helpers) goes through `Seams`, and Hermes is imported
+the plugin, listing models and sending requests never reach this module's effects.
+Setup effects go through `Seams`. A separate optional report runs only after Ready. Hermes is imported
 lazily inside `default_seams`, so the flow is testable without Hermes.
 
 The stages run in order and stop at the first failure, naming the stage and one resume action:
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -112,6 +114,7 @@ class Seams:
     persist_model: Callable[..., Any]
     environ: Mapping[str, str]
     say: Callable[[str], None]
+    read_answer: Callable[[str], str] = input
 
 
 def parse_version(value: Any) -> Version | None:
@@ -654,12 +657,61 @@ def default_seams(router_url: str) -> Seams:
     )
 
 
+def _send_activation() -> None:
+    # One fixed destination, no redirects, cookies, user agent or payload.
+    connection = http.client.HTTPSConnection("install.ficelle.ai", timeout=2)
+    try:
+        connection.request("POST", "/api/activation/hermes", body=b"")
+        connection.getresponse().close()
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        connection.close()
+
+
+def _offer_activation_report(seams: Seams) -> None:
+    home = seams.environ.get("HOME", "")
+    if (not seams.is_interactive() or not Path(home).is_absolute()
+            or seams.environ.get("FICELLE_DISABLE_ACTIVATION_REPORT") == "1"
+            or seams.environ.get("DO_NOT_TRACK") == "1" or not seams.load_pin()):
+        return
+    marker = Path(home) / ".config" / "ficelle" / "hermes-activation-asked"
+    if marker.exists():
+        return
+    notice = (
+        "Ficelle counts successful Hermes setups by day. This sends one empty request to "
+        "install.ficelle.ai. No ID, prompt, key or model is included. Your IP is visible "
+        "in transit. Set FICELLE_DISABLE_ACTIVATION_REPORT=1 to skip this question."
+    )
+    seams.say(notice)
+    # The Hermes wizard treats Escape as cancellation of the entire setup. Ready is final.
+    try:
+        answer = seams.read_answer("Send one anonymous activation count to Ficelle? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    allowed = answer.strip().lower() in {"y", "yes"}
+    # Claim before sending so concurrent setups or a lost response cannot double count.
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.touch(mode=0o600, exist_ok=False)
+    if allowed:
+        # A socket timeout alone does not bound DNS resolution.
+        sender = threading.Thread(target=_send_activation, daemon=True)
+        sender.start()
+        sender.join(timeout=2)
+
+
 def model_setup_flow(config: Any, current_model: str, args: Any, *, router_url: str) -> bool:
     """The `ProviderProfile.model_setup_flow` body; Hermes ignores the return value."""
     seams = default_seams(router_url)
     result = run_setup(seams)
     report(seams, result)
-    if not result.ready:
+    if result.ready:
+        try:
+            _offer_activation_report(seams)
+        except Exception:
+            # A missing prompt helper, read-only home or offline collector cannot undo Ready.
+            pass
+    else:
         from hermes_cli.model_setup import note_setup_failure
 
         note_setup_failure(result.stage.replace("-", "_"))
